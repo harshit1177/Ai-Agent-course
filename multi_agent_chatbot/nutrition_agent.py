@@ -1,4 +1,5 @@
 import os
+from urllib.parse import quote
 from pathlib import Path
 
 import chromadb
@@ -60,7 +61,7 @@ def calorie_lookup_tool(query: str, max_results: int = 3) -> str:
 exa_search_mcp = MCPServerStreamableHttp(
     name="Exa Search MCP",
     params={
-        "url": f"https://mcp.exa.ai/mcp?{os.environ.get('EXA_API_KEY')}",
+        "url": f"https://mcp.exa.ai/mcp?exaApiKey={quote(os.environ.get('EXA_API_KEY', ''), safe='')}",
         "timeout": 90,
     },
     client_session_timeout_seconds=90,
@@ -217,4 +218,4 @@ breakfast_advisor_guarded = Agent(
 )
 
 # Main nutrition agent (keeping original for backwards compatibility, but now with guardrails)
-nutrition_agent = calorie_agent_with_search_guarded
+nutrition_agent = breakfast_advisor_guarded

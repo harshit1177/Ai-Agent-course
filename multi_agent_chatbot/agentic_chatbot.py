@@ -2,11 +2,12 @@ import os
 
 import chainlit as cl
 import dotenv
+
+dotenv.load_dotenv()
+
 from agents import InputGuardrailTripwireTriggered, Runner, SQLiteSession
 from nutrition_agent import exa_search_mcp, nutrition_agent
 from openai.types.responses import ResponseTextDeltaEvent
-
-dotenv.load_dotenv()
 
 
 @cl.on_chat_start
