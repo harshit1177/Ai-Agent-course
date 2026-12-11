@@ -2,6 +2,7 @@ import os
 from pathlib import Path
 
 import chromadb
+import dotenv
 from agents import (
     Agent,
     GuardrailFunctionOutput,
@@ -12,7 +13,10 @@ from agents import (
     input_guardrail,
 )
 from agents.mcp import MCPServerStreamableHttp
+from openai import OpenAI
 from pydantic import BaseModel
+
+dotenv.load_dotenv()
 
 # This is the same code as in the rag.ipynb notebook
 
@@ -226,3 +230,84 @@ breakfast_advisor_guarded = Agent(
 
 # Main nutrition agent (keeping original for backwards compatibility, but now with guardrails)
 nutrition_agent = calorie_agent_with_search_guarded
+
+PREFERRED_FALLBACK_MODELS = [
+    "gpt-4.1-mini",
+    "gpt-4o-mini",
+    "gpt-5-mini",
+    "gpt-4.1-nano",
+    "gpt-4.1",
+    "gpt-4o",
+    "gpt-6-luna",
+    "gpt-6.2-sol",
+    "gpt-5.1-mini",
+]
+
+
+def get_candidate_models() -> list[str]:
+    """Build an ordered list of candidate OpenAI models accessible to the configured API key."""
+    env_model = (os.environ.get("OPENAI_DEFAULT_MODEL") or "").strip()
+    candidates: list[str] = []
+    if env_model and env_model != "gpt-5-nano":
+        candidates.append(env_model)
+    for model_id in PREFERRED_FALLBACK_MODELS:
+        if model_id not in candidates:
+            candidates.append(model_id)
+
+    api_key = (os.environ.get("OPENAI_API_KEY") or "").strip()
+    if not api_key:
+        return candidates
+
+    try:
+        available_ids = {m.id for m in OpenAI(api_key=api_key).models.list().data}
+        if available_ids:
+            filtered = [m for m in candidates if m in available_ids]
+            if filtered:
+                return filtered
+            gpt_models = sorted(
+                [
+                    m
+                    for m in available_ids
+                    if m.startswith("gpt-")
+                    and not any(
+                        skip in m
+                        for skip in (
+                            "instruct",
+                            "realtime",
+                            "audio",
+                            "transcribe",
+                            "tts",
+                            "image",
+                            "search",
+                            "codex",
+                        )
+                    )
+                ],
+                reverse=True,
+            )
+            if gpt_models:
+                return gpt_models
+    except Exception as exc:
+        print(f"Could not list OpenAI models: {exc}", flush=True)
+
+    return candidates
+
+
+def set_all_agents_model(model_name: str) -> None:
+    """Update the active model on every agent and OPENAI_DEFAULT_MODEL."""
+    os.environ["OPENAI_DEFAULT_MODEL"] = model_name
+    for agent_obj in (
+        guardrail_agent,
+        calorie_agent_with_search,
+        calorie_agent_with_search_guarded,
+        healthy_breakfast_planner_agent,
+        breakfast_price_checker_agent,
+        breakfast_advisor,
+        breakfast_advisor_guarded,
+    ):
+        agent_obj.model = model_name
+
+
+CANDIDATE_MODELS = get_candidate_models()
+if CANDIDATE_MODELS:
+    set_all_agents_model(CANDIDATE_MODELS[0])
