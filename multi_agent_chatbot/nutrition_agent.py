@@ -6,6 +6,7 @@ import dotenv
 from agents import (
     Agent,
     GuardrailFunctionOutput,
+    ModelSettings,
     OpenAIChatCompletionsModel,
     RunContextWrapper,
     Runner,
@@ -19,6 +20,10 @@ from openai import AsyncOpenAI, OpenAI
 from pydantic import BaseModel
 
 dotenv.load_dotenv()
+
+# Prevent openai-agents from injecting GPT-5-only defaults (like "verbosity") when using Gemini
+if (os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or "").strip():
+    os.environ["OPENAI_DEFAULT_MODEL"] = "gpt-4o"
 
 # This is the same code as in the rag.ipynb notebook
 
@@ -269,6 +274,18 @@ _gemini_async_client = (
 )
 if _gemini_async_client is not None:
     set_tracing_disabled(True)
+    _orig_gemini_create = _gemini_async_client.chat.completions.create
+
+    async def _gemini_safe_create(*args, **kwargs):
+        for unsupported in ("verbosity", "reasoning_effort", "store", "metadata"):
+            kwargs.pop(unsupported, None)
+        extra_body = kwargs.get("extra_body")
+        if isinstance(extra_body, dict):
+            for unsupported in ("verbosity", "reasoning_effort"):
+                extra_body.pop(unsupported, None)
+        return await _orig_gemini_create(*args, **kwargs)
+
+    _gemini_async_client.chat.completions.create = _gemini_safe_create
 
 
 def get_candidate_models() -> list[str]:
@@ -368,9 +385,11 @@ def set_all_agents_model(model_name: str) -> None:
             model=model_name,
             openai_client=_gemini_async_client,
         )
+        clean_settings = ModelSettings()
     else:
         os.environ["OPENAI_DEFAULT_MODEL"] = model_name
         model_ref = model_name
+        clean_settings = None
 
     for agent_obj in (
         guardrail_agent,
@@ -382,6 +401,8 @@ def set_all_agents_model(model_name: str) -> None:
         breakfast_advisor_guarded,
     ):
         agent_obj.model = model_ref
+        if clean_settings is not None:
+            agent_obj.model_settings = clean_settings
 
 
 CANDIDATE_MODELS = get_candidate_models()
