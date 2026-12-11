@@ -36,6 +36,7 @@ def _is_model_access_error(exc: Exception) -> bool:
             "RESOURCE_EXHAUSTED",
             "high demand",
             "overloaded",
+            "timed out",
         )
     )
 
@@ -48,7 +49,7 @@ async def ensure_mcp_connected() -> bool:
     async with _mcp_connect_lock:
         if not _mcp_connected:
             try:
-                await asyncio.wait_for(exa_search_mcp.connect(), timeout=12)
+                await asyncio.wait_for(exa_search_mcp.connect(), timeout=6)
                 _mcp_connected = True
             except Exception as exc:
                 print(f"Failed to connect to Exa MCP server: {exc}", flush=True)

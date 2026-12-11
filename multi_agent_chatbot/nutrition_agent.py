@@ -281,11 +281,11 @@ nutrition_agent = calorie_agent_with_search_guarded
 GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai/"
 
 PREFERRED_GEMINI_MODELS = [
-    "gemini-3.8-flash",
-    "gemini-4-hydrogen",
     "gemini-3.6-flash",
     "gemini-3.5-flash-lite",
     "gemini-3.1-flash-lite",
+    "gemini-3.8-flash",
+    "gemini-4-hydrogen",
     "gemini-2.5-flash",
 ]
 
@@ -410,7 +410,7 @@ _gemini_async_client = (
         api_key=_gemini_key,
         base_url=GEMINI_BASE_URL,
         max_retries=0,
-        timeout=25.0,
+        timeout=45.0,
     )
     if _gemini_key
     else None
