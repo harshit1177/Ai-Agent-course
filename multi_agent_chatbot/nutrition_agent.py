@@ -6,14 +6,16 @@ import dotenv
 from agents import (
     Agent,
     GuardrailFunctionOutput,
+    OpenAIChatCompletionsModel,
     RunContextWrapper,
     Runner,
     TResponseInputItem,
     function_tool,
     input_guardrail,
+    set_tracing_disabled,
 )
 from agents.mcp import MCPServerStreamableHttp
-from openai import OpenAI
+from openai import AsyncOpenAI, OpenAI
 from pydantic import BaseModel
 
 dotenv.load_dotenv()
@@ -231,6 +233,17 @@ breakfast_advisor_guarded = Agent(
 # Main nutrition agent (keeping original for backwards compatibility, but now with guardrails)
 nutrition_agent = calorie_agent_with_search_guarded
 
+GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai/"
+
+PREFERRED_GEMINI_MODELS = [
+    "gemini-3.8-flash",
+    "gemini-4-hydrogen",
+    "gemini-3.6-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+    "gemini-2.5-flash",
+]
+
 PREFERRED_FALLBACK_MODELS = [
     "gpt-4.1-mini",
     "gpt-4o-mini",
@@ -244,10 +257,65 @@ PREFERRED_FALLBACK_MODELS = [
 ]
 
 
+def _get_gemini_api_key() -> str:
+    return (
+        os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or ""
+    ).strip()
+
+
+_gemini_key = _get_gemini_api_key()
+_gemini_async_client = (
+    AsyncOpenAI(api_key=_gemini_key, base_url=GEMINI_BASE_URL) if _gemini_key else None
+)
+if _gemini_async_client is not None:
+    set_tracing_disabled(True)
+
+
 def get_candidate_models() -> list[str]:
-    """Build an ordered list of candidate OpenAI models accessible to the configured API key."""
+    """Build an ordered list of accessible models (prefers GEMINI_API_KEY if configured)."""
+    gemini_key = _get_gemini_api_key()
+    if gemini_key:
+        env_gemini = (os.environ.get("GEMINI_MODEL") or "").strip()
+        candidates: list[str] = []
+        if env_gemini:
+            candidates.append(env_gemini)
+        for model_id in PREFERRED_GEMINI_MODELS:
+            if model_id not in candidates:
+                candidates.append(model_id)
+
+        try:
+            raw_ids = [
+                m.id.removeprefix("models/")
+                for m in OpenAI(
+                    api_key=gemini_key, base_url=GEMINI_BASE_URL
+                ).models.list().data
+            ]
+            available_ids = set(raw_ids)
+            if available_ids:
+                filtered = [m for m in candidates if m in available_ids]
+                if filtered:
+                    return filtered
+                gemini_models = sorted(
+                    [
+                        m
+                        for m in available_ids
+                        if m.startswith("gemini-")
+                        and not any(
+                            skip in m
+                            for skip in ("embedding", "imagen", "veo", "aqa", "tts")
+                        )
+                    ],
+                    reverse=True,
+                )
+                if gemini_models:
+                    return gemini_models
+        except Exception as exc:
+            print(f"Could not list Gemini models: {exc}", flush=True)
+
+        return candidates
+
     env_model = (os.environ.get("OPENAI_DEFAULT_MODEL") or "").strip()
-    candidates: list[str] = []
+    candidates = []
     if env_model and env_model != "gpt-5-nano":
         candidates.append(env_model)
     for model_id in PREFERRED_FALLBACK_MODELS:
@@ -294,8 +362,16 @@ def get_candidate_models() -> list[str]:
 
 
 def set_all_agents_model(model_name: str) -> None:
-    """Update the active model on every agent and OPENAI_DEFAULT_MODEL."""
-    os.environ["OPENAI_DEFAULT_MODEL"] = model_name
+    """Update the active model on every agent (Gemini OpenAI-compat or OpenAI)."""
+    if _gemini_async_client is not None:
+        model_ref: str | OpenAIChatCompletionsModel = OpenAIChatCompletionsModel(
+            model=model_name,
+            openai_client=_gemini_async_client,
+        )
+    else:
+        os.environ["OPENAI_DEFAULT_MODEL"] = model_name
+        model_ref = model_name
+
     for agent_obj in (
         guardrail_agent,
         calorie_agent_with_search,
@@ -305,7 +381,7 @@ def set_all_agents_model(model_name: str) -> None:
         breakfast_advisor,
         breakfast_advisor_guarded,
     ):
-        agent_obj.model = model_name
+        agent_obj.model = model_ref
 
 
 CANDIDATE_MODELS = get_candidate_models()
