@@ -406,7 +406,14 @@ def _inject_thought_signatures(messages) -> None:
 
 _gemini_key = _get_gemini_api_key()
 _gemini_async_client = (
-    AsyncOpenAI(api_key=_gemini_key, base_url=GEMINI_BASE_URL) if _gemini_key else None
+    AsyncOpenAI(
+        api_key=_gemini_key,
+        base_url=GEMINI_BASE_URL,
+        max_retries=0,
+        timeout=25.0,
+    )
+    if _gemini_key
+    else None
 )
 if _gemini_async_client is not None:
     set_tracing_disabled(True)
@@ -464,9 +471,6 @@ def get_candidate_models() -> list[str]:
             ]
             available_ids = set(raw_ids)
             if available_ids:
-                filtered = [m for m in candidates if m in available_ids]
-                if filtered:
-                    return filtered
                 gemini_models = sorted(
                     [
                         m
@@ -474,13 +478,28 @@ def get_candidate_models() -> list[str]:
                         if m.startswith("gemini-")
                         and not any(
                             skip in m
-                            for skip in ("embedding", "imagen", "veo", "aqa", "tts")
+                            for skip in (
+                                "embedding",
+                                "imagen",
+                                "veo",
+                                "aqa",
+                                "tts",
+                                "image",
+                                "audio",
+                                "robotics",
+                                "computer-use",
+                                "deep-research",
+                            )
                         )
                     ],
                     reverse=True,
                 )
-                if gemini_models:
-                    return gemini_models
+                filtered = [m for m in candidates if m in available_ids]
+                for gm in gemini_models:
+                    if gm not in filtered:
+                        filtered.append(gm)
+                if filtered:
+                    return filtered
         except Exception as exc:
             print(f"Could not list Gemini models: {exc}", flush=True)
 

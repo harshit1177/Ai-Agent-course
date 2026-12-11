@@ -25,7 +25,19 @@ def _is_model_access_error(exc: Exception) -> bool:
     if isinstance(exc, (PermissionDeniedError, NotFoundError)):
         return True
     msg_text = str(exc)
-    return "model_not_found" in msg_text or "does not have access to model" in msg_text
+    return any(
+        marker in msg_text
+        for marker in (
+            "model_not_found",
+            "does not have access to model",
+            "Error code: 503",
+            "Error code: 429",
+            "UNAVAILABLE",
+            "RESOURCE_EXHAUSTED",
+            "high demand",
+            "overloaded",
+        )
+    )
 
 
 async def ensure_mcp_connected() -> bool:
