@@ -57,10 +57,18 @@ def calorie_lookup_tool(query: str, max_results: int = 3) -> str:
 
 # EXA Search MCP setup
 # Increased EXA timeout from 30 to 90 seconds since EXA can take longer than 30 seconds to respond when under heavy load
+exa_api_key = (os.environ.get("EXA_API_KEY") or "").strip()
+if exa_api_key.startswith("exaApiKey="):
+    exa_mcp_url = f"https://mcp.exa.ai/mcp?{exa_api_key}"
+elif exa_api_key:
+    exa_mcp_url = f"https://mcp.exa.ai/mcp?exaApiKey={exa_api_key}"
+else:
+    exa_mcp_url = "https://mcp.exa.ai/mcp"
+
 exa_search_mcp = MCPServerStreamableHttp(
     name="Exa Search MCP",
     params={
-        "url": f"https://mcp.exa.ai/mcp?{os.environ.get('EXA_API_KEY')}",
+        "url": exa_mcp_url,
         "timeout": 90,
     },
     client_session_timeout_seconds=90,
