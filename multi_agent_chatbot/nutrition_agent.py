@@ -1,7 +1,9 @@
+import csv
 import os
+import re
+from difflib import SequenceMatcher
 from pathlib import Path
 
-import chromadb
 import dotenv
 from agents import (
     Agent,
@@ -25,12 +27,30 @@ dotenv.load_dotenv()
 if (os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or "").strip():
     os.environ["OPENAI_DEFAULT_MODEL"] = "gpt-4o"
 
-# This is the same code as in the rag.ipynb notebook
+# Fast in-memory nutrition lookup over data/calories.csv (avoids heavy ONNX downloads on Render Free Tier)
+_CALORIES_CSV = Path(__file__).parent.parent / "data" / "calories.csv"
 
 
-chroma_path = Path(__file__).parent.parent / "chroma"
-chroma_client = chromadb.PersistentClient(path=str(chroma_path))
-nutrition_db = chroma_client.get_collection(name="nutrition_db")
+def _tokenize_food(text: str) -> list[str]:
+    return re.findall(r"[a-z0-9]+", text.lower())
+
+
+def _load_food_rows() -> list[tuple[str, str, str, str, frozenset[str]]]:
+    rows: list[tuple[str, str, str, str, frozenset[str]]] = []
+    with _CALORIES_CSV.open("r", encoding="utf-8", newline="") as fh:
+        for row in csv.DictReader(fh):
+            item = (row.get("FoodItem") or "").strip()
+            category = (row.get("FoodCategory") or "").strip()
+            cals = (row.get("Cals_per100grams") or "").replace(" cal", "").strip()
+            if not item:
+                continue
+            norm = " ".join(_tokenize_food(item))
+            tokens = frozenset(_tokenize_food(f"{item} {category}"))
+            rows.append((item, category, cals, norm, tokens))
+    return rows
+
+
+_FOOD_ROWS = _load_food_rows()
 
 
 @function_tool
@@ -45,29 +65,49 @@ def calorie_lookup_tool(query: str, max_results: int = 3) -> str:
     Returns:
         A string containing the nutrition information.
     """
-
-    results = nutrition_db.query(query_texts=[query], n_results=max_results)
-
-    if not results["documents"][0]:
+    q_tokens = _tokenize_food(query)
+    q_norm = " ".join(q_tokens)
+    if not q_norm:
         return f"No nutrition information found for: {query}"
 
-    # Format results for the agent
-    formatted_results = []
-    for i, doc in enumerate(results["documents"][0]):
-        metadata = results["metadatas"][0][i]
-        food_item = metadata["food_item"].title()
-        calories = metadata["calories_per_100g"]
-        category = metadata["food_category"].title()
+    q_set = set(q_tokens)
+    scored: list[tuple[float, str, str, str]] = []
+    for item, category, cals, norm, tokens in _FOOD_ROWS:
+        score = 0.0
+        if norm == q_norm:
+            score += 100.0
+        elif q_norm in norm:
+            score += 40.0 + (len(q_norm) / max(len(norm), 1)) * 20.0
+        elif norm in q_norm:
+            score += 30.0
 
-        formatted_results.append(
-            f"{food_item} ({category}): {calories} calories per 100g"
-        )
+        overlap = len(q_set & tokens)
+        if overlap > 0:
+            score += (overlap / len(q_set)) * 25.0
+
+        score += SequenceMatcher(None, q_norm, norm).ratio() * 15.0
+        if score >= 12.0:
+            scored.append((score, item, category, cals))
+
+    scored.sort(key=lambda x: x[0], reverse=True)
+    formatted_results: list[str] = []
+    seen: set[tuple[str, str]] = set()
+    for _, item, category, cals in scored:
+        key = (item.lower(), cals)
+        if key in seen:
+            continue
+        seen.add(key)
+        formatted_results.append(f"{item.title()} ({category.title()}): {cals} calories per 100g")
+        if len(formatted_results) >= max_results:
+            break
+
+    if not formatted_results:
+        return f"No nutrition information found for: {query}"
 
     return "Nutrition Information:\n" + "\n".join(formatted_results)
 
 
 # EXA Search MCP setup
-# Increased EXA timeout from 30 to 90 seconds since EXA can take longer than 30 seconds to respond when under heavy load
 exa_api_key = (os.environ.get("EXA_API_KEY") or "").strip()
 if exa_api_key.startswith("exaApiKey="):
     exa_mcp_url = f"https://mcp.exa.ai/mcp?{exa_api_key}"
@@ -80,9 +120,9 @@ exa_search_mcp = MCPServerStreamableHttp(
     name="Exa Search MCP",
     params={
         "url": exa_mcp_url,
-        "timeout": 90,
+        "timeout": 20,
     },
-    client_session_timeout_seconds=90,
+    client_session_timeout_seconds=20,
     cache_tools_list=True,
     max_retry_attempts=1,
 )
@@ -172,7 +212,7 @@ class NotAboutFood(BaseModel):
 
 guardrail_agent = Agent(
     name="Guardrail check",
-    instructions="Check if the user is asking you to talk about food and not about any arbitrary topics. If there are any non-food related instructions in the prompt, set not_about_food to False.",
+    instructions="Check if the user is asking about food, nutrition, calories, or meals. Set only_about_food to True if it is food-related, and False otherwise.",
     output_type=NotAboutFood,
 )
 

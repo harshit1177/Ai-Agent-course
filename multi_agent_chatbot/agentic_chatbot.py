@@ -36,7 +36,7 @@ async def ensure_mcp_connected() -> bool:
     async with _mcp_connect_lock:
         if not _mcp_connected:
             try:
-                await exa_search_mcp.connect()
+                await asyncio.wait_for(exa_search_mcp.connect(), timeout=12)
                 _mcp_connected = True
             except Exception as exc:
                 print(f"Failed to connect to Exa MCP server: {exc}", flush=True)
@@ -74,6 +74,7 @@ async def on_message(message: cl.Message):
         streamed_any_token = False
 
         try:
+            print(f"[chat] Running model {model_name} (mcp_ready={mcp_ready})", flush=True)
             result = Runner.run_streamed(
                 nutrition_agent,
                 message.content,
@@ -82,27 +83,43 @@ async def on_message(message: cl.Message):
 
             async for event in result.stream_events():
                 # Stream final message text to screen
-                if event.type == "raw_response_event" and isinstance(
-                    event.data, ResponseTextDeltaEvent
-                ):
-                    streamed_any_token = True
-                    await msg.stream_token(token=event.data.delta)
-                    print(event.data.delta, end="", flush=True)
+                if event.type == "raw_response_event":
+                    data = event.data
+                    delta_text = None
+                    if isinstance(data, ResponseTextDeltaEvent):
+                        delta_text = data.delta
+                    elif (
+                        getattr(data, "type", None) == "response.output_text.delta"
+                        and isinstance(getattr(data, "delta", None), str)
+                    ):
+                        delta_text = data.delta
 
-                elif (
-                    event.type == "raw_response_event"
-                    and hasattr(event.data, "item")
-                    and hasattr(event.data.item, "type")
-                    and event.data.item.type == "function_call"
-                    and len(event.data.item.arguments) > 0
-                ):
-                    with cl.Step(name=f"{event.data.item.name}", type="tool") as step:
-                        step.input = event.data.item.arguments
-                        print(
-                            f"\nTool call: {event.data.item.name} with args: {event.data.item.arguments}"
-                        )
+                    if delta_text:
+                        streamed_any_token = True
+                        await msg.stream_token(token=delta_text)
+                        print(delta_text, end="", flush=True)
+                    elif (
+                        hasattr(data, "item")
+                        and hasattr(data.item, "type")
+                        and data.item.type == "function_call"
+                        and len(data.item.arguments) > 0
+                    ):
+                        with cl.Step(name=f"{data.item.name}", type="tool") as step:
+                            step.input = data.item.arguments
+                            print(
+                                f"\nTool call: {data.item.name} with args: {data.item.arguments}",
+                                flush=True,
+                            )
 
-            await msg.update()
+            if streamed_any_token:
+                await msg.update()
+            elif getattr(result, "final_output", None):
+                await cl.Message(content=str(result.final_output)).send()
+            else:
+                await cl.Message(
+                    content="No output was returned by the model. Please try again."
+                ).send()
+
             _active_model_index = min(
                 _active_model_index + offset, max(len(CANDIDATE_MODELS) - 1, 0)
             )
