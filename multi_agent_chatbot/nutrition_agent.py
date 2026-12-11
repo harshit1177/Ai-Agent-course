@@ -308,6 +308,102 @@ def _get_gemini_api_key() -> str:
     ).strip()
 
 
+_THOUGHT_SIG_CACHE: dict[object, object] = {}
+
+
+def _extract_extra_content(obj) -> object | None:
+    extra = getattr(obj, "extra_content", None)
+    if extra is None and getattr(obj, "model_extra", None):
+        extra = obj.model_extra.get("extra_content")
+    return extra
+
+
+def _capture_stream_tc(
+    tc,
+    index_to_id: dict[int, str],
+    index_to_fn: dict[int, list[str]],
+    pending_extra: dict[int, object],
+) -> None:
+    idx = getattr(tc, "index", 0) or 0
+    tc_id = getattr(tc, "id", None)
+    if tc_id:
+        index_to_id[idx] = tc_id
+
+    fn = getattr(tc, "function", None)
+    if fn is not None:
+        entry = index_to_fn.setdefault(idx, ["", ""])
+        if getattr(fn, "name", None):
+            entry[0] = fn.name
+        if getattr(fn, "arguments", None):
+            entry[1] += fn.arguments
+
+    extra = _extract_extra_content(tc)
+    if extra is not None:
+        pending_extra[idx] = extra
+
+    if idx in pending_extra:
+        saved_extra = pending_extra[idx]
+        if len(_THOUGHT_SIG_CACHE) > 500:
+            _THOUGHT_SIG_CACHE.clear()
+        resolved_id = tc_id or index_to_id.get(idx)
+        if resolved_id:
+            _THOUGHT_SIG_CACHE[resolved_id] = saved_extra
+        if idx in index_to_fn:
+            name, args = index_to_fn[idx]
+            if name:
+                _THOUGHT_SIG_CACHE[(name, args)] = saved_extra
+
+
+class _ThoughtSigAsyncStream:
+    """AsyncStream proxy that captures Gemini thought_signature extra_content on tool calls."""
+
+    def __init__(self, stream):
+        self._stream = stream
+        self._index_to_id: dict[int, str] = {}
+        self._index_to_fn: dict[int, list[str]] = {}
+        self._pending_extra: dict[int, object] = {}
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        chunk = await self._stream.__anext__()
+        for choice in getattr(chunk, "choices", None) or ():
+            delta = getattr(choice, "delta", None)
+            for tc in getattr(delta, "tool_calls", None) or ():
+                _capture_stream_tc(
+                    tc, self._index_to_id, self._index_to_fn, self._pending_extra
+                )
+        return chunk
+
+    async def __aenter__(self):
+        await self._stream.__aenter__()
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb):
+        return await self._stream.__aexit__(exc_type, exc, tb)
+
+    def __getattr__(self, name):
+        return getattr(self._stream, name)
+
+
+def _inject_thought_signatures(messages) -> None:
+    if not isinstance(messages, list):
+        return
+    for msg in messages:
+        if not (isinstance(msg, dict) and isinstance(msg.get("tool_calls"), list)):
+            continue
+        for tc in msg["tool_calls"]:
+            if not isinstance(tc, dict) or "extra_content" in tc:
+                continue
+            sig = _THOUGHT_SIG_CACHE.get(tc.get("id"))
+            if sig is None and isinstance(tc.get("function"), dict):
+                fn = tc["function"]
+                sig = _THOUGHT_SIG_CACHE.get((fn.get("name"), fn.get("arguments")))
+            if sig is not None:
+                tc["extra_content"] = sig
+
+
 _gemini_key = _get_gemini_api_key()
 _gemini_async_client = (
     AsyncOpenAI(api_key=_gemini_key, base_url=GEMINI_BASE_URL) if _gemini_key else None
@@ -323,7 +419,26 @@ if _gemini_async_client is not None:
         if isinstance(extra_body, dict):
             for unsupported in ("verbosity", "reasoning_effort"):
                 extra_body.pop(unsupported, None)
-        return await _orig_gemini_create(*args, **kwargs)
+
+        _inject_thought_signatures(kwargs.get("messages"))
+        response = await _orig_gemini_create(*args, **kwargs)
+
+        if kwargs.get("stream"):
+            return _ThoughtSigAsyncStream(response)
+
+        for choice in getattr(response, "choices", None) or ():
+            message = getattr(choice, "message", None)
+            for tc in getattr(message, "tool_calls", None) or ():
+                extra = _extract_extra_content(tc)
+                if extra is not None:
+                    if len(_THOUGHT_SIG_CACHE) > 500:
+                        _THOUGHT_SIG_CACHE.clear()
+                    if getattr(tc, "id", None):
+                        _THOUGHT_SIG_CACHE[tc.id] = extra
+                    fn = getattr(tc, "function", None)
+                    if fn is not None and getattr(fn, "name", None):
+                        _THOUGHT_SIG_CACHE[(fn.name, getattr(fn, "arguments", ""))] = extra
+        return response
 
     _gemini_async_client.chat.completions.create = _gemini_safe_create
 
