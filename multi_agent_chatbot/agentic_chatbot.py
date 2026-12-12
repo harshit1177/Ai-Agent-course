@@ -143,6 +143,33 @@ async def on_message(message: cl.Message):
             ).send()
             return
         except Exception as exc:
+            if not streamed_any_token and "INVALID_ARGUMENT" in str(exc):
+                print(
+                    f"Streaming hit INVALID_ARGUMENT on {model_name}; retrying non-streamed Runner.run...",
+                    flush=True,
+                )
+                try:
+                    run_result = await Runner.run(
+                        nutrition_agent,
+                        message.content,
+                        session=session,
+                    )
+                    output_text = getattr(run_result, "final_output", None)
+                    if output_text:
+                        await cl.Message(content=str(output_text)).send()
+                        _active_model_index = min(
+                            _active_model_index + offset,
+                            max(len(CANDIDATE_MODELS) - 1, 0),
+                        )
+                        return
+                except InputGuardrailTripwireTriggered:
+                    await cl.Message(
+                        content="I can only answer questions about food and nutrition. Try asking about a meal or ingredient!"
+                    ).send()
+                    return
+                except Exception as retry_exc:
+                    exc = retry_exc
+
             if _is_model_access_error(exc):
                 last_model_error = exc
                 print(

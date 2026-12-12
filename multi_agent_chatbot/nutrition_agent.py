@@ -320,11 +320,13 @@ def _extract_extra_content(obj) -> object | None:
 
 def _capture_stream_tc(
     tc,
+    fallback_idx: int,
     index_to_id: dict[int, str],
     index_to_fn: dict[int, list[str]],
     pending_extra: dict[int, object],
 ) -> None:
-    idx = getattr(tc, "index", 0) or 0
+    raw_idx = getattr(tc, "index", None)
+    idx = fallback_idx if raw_idx is None else raw_idx
     tc_id = getattr(tc, "id", None)
     if tc_id:
         index_to_id[idx] = tc_id
@@ -370,9 +372,9 @@ class _ThoughtSigAsyncStream:
         chunk = await self._stream.__anext__()
         for choice in getattr(chunk, "choices", None) or ():
             delta = getattr(choice, "delta", None)
-            for tc in getattr(delta, "tool_calls", None) or ():
+            for pos, tc in enumerate(getattr(delta, "tool_calls", None) or ()):
                 _capture_stream_tc(
-                    tc, self._index_to_id, self._index_to_fn, self._pending_extra
+                    tc, pos, self._index_to_id, self._index_to_fn, self._pending_extra
                 )
         return chunk
 
@@ -420,15 +422,47 @@ if _gemini_async_client is not None:
     _orig_gemini_create = _gemini_async_client.chat.completions.create
 
     async def _gemini_safe_create(*args, **kwargs):
-        for unsupported in ("verbosity", "reasoning_effort", "store", "metadata"):
+        for unsupported in (
+            "verbosity",
+            "reasoning_effort",
+            "parallel_tool_calls",
+            "store",
+            "metadata",
+        ):
             kwargs.pop(unsupported, None)
         extra_body = kwargs.get("extra_body")
         if isinstance(extra_body, dict):
-            for unsupported in ("verbosity", "reasoning_effort"):
+            for unsupported in ("verbosity", "reasoning_effort", "parallel_tool_calls"):
                 extra_body.pop(unsupported, None)
 
         _inject_thought_signatures(kwargs.get("messages"))
-        response = await _orig_gemini_create(*args, **kwargs)
+        try:
+            response = await _orig_gemini_create(*args, **kwargs)
+        except Exception as exc:
+            if "INVALID_ARGUMENT" in str(exc):
+                msgs = kwargs.get("messages") or []
+                summary = [
+                    (
+                        m.get("role") if isinstance(m, dict) else type(m).__name__,
+                        [
+                            (
+                                tc.get("id"),
+                                (tc.get("function") or {}).get("name"),
+                                "extra_content" in tc,
+                            )
+                            for tc in (m.get("tool_calls") or [])
+                            if isinstance(tc, dict)
+                        ]
+                        if isinstance(m, dict) and m.get("tool_calls")
+                        else None,
+                    )
+                    for m in msgs
+                ]
+                print(
+                    f"[gemini 400] stream={kwargs.get('stream')} msgs={summary} err={exc}",
+                    flush=True,
+                )
+            raise
 
         if kwargs.get("stream"):
             return _ThoughtSigAsyncStream(response)
