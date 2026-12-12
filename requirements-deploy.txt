@@ -1,0 +1,11 @@
+# Minimal dependencies to run multi_agent_chatbot on Render.
+# Install with: pip install -r requirements-deploy.txt -c requirements.txt
+# (requirements.txt is used as constraints so transitive deps keep their tested versions)
+chainlit==2.8.0
+openai==1.107.3
+openai-agents==0.3.0
+chromadb==1.0.21
+onnxruntime==1.22.1
+tokenizers==0.22.0
+python-dotenv==1.1.1
+pydantic==2.11.9
