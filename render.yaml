@@ -1,0 +1,18 @@
+services:
+  - type: web
+    name: ai-agent-course
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements-deploy.txt -c requirements.txt
+    startCommand: bash multi_agent_chatbot/run_chatbot.sh
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.13.1"
+      - key: ANONYMIZED_TELEMETRY
+        value: "False"
+      - key: GROQ_API_KEY
+        sync: false        # set this in the Render dashboard
+      - key: GROQ_MODEL
+        value: openai/gpt-oss-120b
+      - key: EXA_API_KEY
+        sync: false        # optional - Exa search also works without a key

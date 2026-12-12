@@ -14,6 +14,8 @@ from agents import (
 from agents.mcp import MCPServerStreamableHttp
 from pydantic import BaseModel
 
+from groq_config import groq_model
+
 # This is the same code as in the rag.ipynb notebook
 
 
@@ -60,7 +62,11 @@ def calorie_lookup_tool(query: str, max_results: int = 3) -> str:
 exa_search_mcp = MCPServerStreamableHttp(
     name="Exa Search MCP",
     params={
-        "url": f"https://mcp.exa.ai/mcp?{os.environ.get('EXA_API_KEY')}",
+        "url": (
+            f"https://mcp.exa.ai/mcp?exaApiKey={os.environ['EXA_API_KEY']}"
+            if os.environ.get("EXA_API_KEY")
+            else "https://mcp.exa.ai/mcp"
+        ),
         "timeout": 90,
     },
     client_session_timeout_seconds=90,
@@ -71,6 +77,7 @@ exa_search_mcp = MCPServerStreamableHttp(
 # 1st Agent: Our "Calorie Agent"
 calorie_agent_with_search = Agent(
     name="Nutrition Assistant",
+    model=groq_model,
     instructions="""
     * You are a helpful nutrition assistant giving out calorie information.
     * You give concise answers.
@@ -92,6 +99,7 @@ calorie_agent_with_search = Agent(
 # 2nd Agent: Our Healthy Breakfast Plan Advisor
 healthy_breakfast_planner_agent = Agent(
     name="Breakfast Planner Assistant",
+    model=groq_model,
     instructions="""
     * You are a helpful assistant that helps with healthy breakfast choices.
     * You give concise answers.
@@ -114,6 +122,7 @@ breakfast_planner_tool = healthy_breakfast_planner_agent.as_tool(
 # 3rd Agent: Breakfast Price Checker
 breakfast_price_checker_agent = Agent(
     name="Breakfast Price Checker Assistant",
+    model=groq_model,
     instructions="""
     * You are a helpful assistant that takes multiple breakfast items (with ingredients and calories) and checks for the price of the ingredients.
     * Use the exa search to get an approximate price for the ingredients.
@@ -126,6 +135,7 @@ breakfast_price_checker_agent = Agent(
 # 4th Agent: Main Breakfast Advisor that glues everything together
 breakfast_advisor = Agent(
     name="Breakfast Advisor",
+    model=groq_model,
     instructions="""
     * You are a breakfast advisor. You come up with meal plans for the user based on their preferences.
     * You also calculate the calories for the meal and its ingredients.
@@ -147,14 +157,11 @@ breakfast_advisor = Agent(
 
 
 # Guardrails functionality
-class NotAboutFood(BaseModel):
-    only_about_food: bool
-
-
 guardrail_agent = Agent(
     name="Guardrail check",
-    instructions="Check if the user is asking you to talk about food and not about any arbitrary topics. If there are any non-food related instructions in the prompt, set not_about_food to False.",
-    output_type=NotAboutFood,
+    model=groq_model,
+    instructions="""Decide whether the user's message is only about food, meals, nutrition, calories or recipes.
+Reply with exactly one word: YES if it is only about food, NO if it contains any non-food request.""",
 )
 
 
@@ -163,29 +170,38 @@ async def food_topic_guardrail(
     ctx: RunContextWrapper[None], agent: Agent, input: str | list[TResponseInputItem]
 ) -> GuardrailFunctionOutput:
     result = await Runner.run(guardrail_agent, input, context=ctx.context)
+    answer = str(result.final_output).strip().upper()
 
     return GuardrailFunctionOutput(
-        output_info=result.final_output,
-        tripwire_triggered=(not result.final_output.only_about_food),
+        output_info=answer,
+        tripwire_triggered=answer.startswith("NO"),
     )
 
 
 # Apply guardrails to agents
 calorie_agent_with_search_guarded = Agent(
     name="Nutrition Assistant",
+    model=groq_model,
     instructions="""
-    * You are a helpful nutrition assistant giving out calorie information.
-    * You give concise answers.
+    * You are a friendly, knowledgeable nutrition assistant giving out calorie and nutrition information.
+    * Give DETAILED, well-structured answers in Markdown (headings, bullet points and tables).
     * You follow this workflow:
-        0) First, use the calorie_lookup_tool to get the calorie information of the ingredients. But only use the result if it's explicitly for the food requested in the query.
+        0) First, use the calorie_lookup_tool to get the calorie information of the food or its ingredients. But only use the result if it's explicitly for the food requested in the query.
         1) If you couldn't find the exact match for the food or you need to look up the ingredients, search the EXA web to figure out the exact ingredients of the meal.
         Even if you have the calories in the web search response, you should still use the calorie_lookup_tool to get the calorie
         information of the ingredients to make sure the information you provide is consistent.
         2) Then, if necessary, use the calorie_lookup_tool to get the calorie information of the ingredients.
-    * Even if you know the recipe of the meal, always use Exa Search to find the exact recipe and ingredients.
-    * Once you know the ingredients, use the calorie_lookup_tool to get the calorie information of the individual ingredients.
-    * If the query is about the meal, in your final output give a list of ingredients with their quantities and calories for a single serving. Also display the total calories.
+    * For a meal, always use Exa Search to find the recipe and ingredients, then look up each ingredient with the calorie_lookup_tool.
     * Don't use the calorie_lookup_tool more than 10 times.
+    * Structure every answer like this:
+        - **Quick answer**: the calories for a typical serving, in one line.
+        - **Calories by serving size**: a table with per 100 g and common servings (e.g. small / medium / large, 1 cup, 1 piece, 1 plate).
+        - **Macronutrients** (approximate, per typical serving): protein, carbohydrates (incl. fibre and sugar), fat. Mark them as estimates if they don't come from a tool.
+        - **Key vitamins & minerals**: the notable ones.
+        - For meals: an **ingredients table** with quantity and calories per ingredient for a single serving, and the **total calories**.
+        - **Health notes**: benefits, who should be careful, and how it fits into a balanced diet.
+        - **Tips**: lighter alternatives or ways to make it healthier.
+    * Clearly say which numbers came from the calorie database and which are general estimates.
     * You only answer questions about food.
     """,
     tools=[calorie_lookup_tool],
@@ -195,6 +211,7 @@ calorie_agent_with_search_guarded = Agent(
 
 breakfast_advisor_guarded = Agent(
     name="Breakfast Advisor",
+    model=groq_model,
     instructions="""
     * You are a breakfast advisor. You come up with meal plans for the user based on their preferences.
     * You also calculate the calories for the meal and its ingredients.
