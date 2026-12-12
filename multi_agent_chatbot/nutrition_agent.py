@@ -1,25 +1,56 @@
+import csv
 import os
+import re
+from difflib import SequenceMatcher
 from pathlib import Path
 
-import chromadb
+import dotenv
 from agents import (
     Agent,
     GuardrailFunctionOutput,
+    ModelSettings,
+    OpenAIChatCompletionsModel,
     RunContextWrapper,
     Runner,
     TResponseInputItem,
     function_tool,
     input_guardrail,
+    set_tracing_disabled,
 )
 from agents.mcp import MCPServerStreamableHttp
+from openai import AsyncOpenAI, OpenAI
 from pydantic import BaseModel
 
-# This is the same code as in the rag.ipynb notebook
+dotenv.load_dotenv()
+
+# Prevent openai-agents from injecting GPT-5-only defaults (like "verbosity") when using Gemini
+if (os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or "").strip():
+    os.environ["OPENAI_DEFAULT_MODEL"] = "gpt-4o"
+
+# Fast in-memory nutrition lookup over data/calories.csv (avoids heavy ONNX downloads on Render Free Tier)
+_CALORIES_CSV = Path(__file__).parent.parent / "data" / "calories.csv"
 
 
-chroma_path = Path(__file__).parent.parent / "chroma"
-chroma_client = chromadb.PersistentClient(path=str(chroma_path))
-nutrition_db = chroma_client.get_collection(name="nutrition_db")
+def _tokenize_food(text: str) -> list[str]:
+    return re.findall(r"[a-z0-9]+", text.lower())
+
+
+def _load_food_rows() -> list[tuple[str, str, str, str, frozenset[str]]]:
+    rows: list[tuple[str, str, str, str, frozenset[str]]] = []
+    with _CALORIES_CSV.open("r", encoding="utf-8", newline="") as fh:
+        for row in csv.DictReader(fh):
+            item = (row.get("FoodItem") or "").strip()
+            category = (row.get("FoodCategory") or "").strip()
+            cals = (row.get("Cals_per100grams") or "").replace(" cal", "").strip()
+            if not item:
+                continue
+            norm = " ".join(_tokenize_food(item))
+            tokens = frozenset(_tokenize_food(f"{item} {category}"))
+            rows.append((item, category, cals, norm, tokens))
+    return rows
+
+
+_FOOD_ROWS = _load_food_rows()
 
 
 @function_tool
@@ -34,36 +65,64 @@ def calorie_lookup_tool(query: str, max_results: int = 3) -> str:
     Returns:
         A string containing the nutrition information.
     """
-
-    results = nutrition_db.query(query_texts=[query], n_results=max_results)
-
-    if not results["documents"][0]:
+    q_tokens = _tokenize_food(query)
+    q_norm = " ".join(q_tokens)
+    if not q_norm:
         return f"No nutrition information found for: {query}"
 
-    # Format results for the agent
-    formatted_results = []
-    for i, doc in enumerate(results["documents"][0]):
-        metadata = results["metadatas"][0][i]
-        food_item = metadata["food_item"].title()
-        calories = metadata["calories_per_100g"]
-        category = metadata["food_category"].title()
+    q_set = set(q_tokens)
+    scored: list[tuple[float, str, str, str]] = []
+    for item, category, cals, norm, tokens in _FOOD_ROWS:
+        score = 0.0
+        if norm == q_norm:
+            score += 100.0
+        elif q_norm in norm:
+            score += 40.0 + (len(q_norm) / max(len(norm), 1)) * 20.0
+        elif norm in q_norm:
+            score += 30.0
 
-        formatted_results.append(
-            f"{food_item} ({category}): {calories} calories per 100g"
-        )
+        overlap = len(q_set & tokens)
+        if overlap > 0:
+            score += (overlap / len(q_set)) * 25.0
+
+        score += SequenceMatcher(None, q_norm, norm).ratio() * 15.0
+        if score >= 12.0:
+            scored.append((score, item, category, cals))
+
+    scored.sort(key=lambda x: x[0], reverse=True)
+    formatted_results: list[str] = []
+    seen: set[tuple[str, str]] = set()
+    for _, item, category, cals in scored:
+        key = (item.lower(), cals)
+        if key in seen:
+            continue
+        seen.add(key)
+        formatted_results.append(f"{item.title()} ({category.title()}): {cals} calories per 100g")
+        if len(formatted_results) >= max_results:
+            break
+
+    if not formatted_results:
+        return f"No nutrition information found for: {query}"
 
     return "Nutrition Information:\n" + "\n".join(formatted_results)
 
 
 # EXA Search MCP setup
-# Increased EXA timeout from 30 to 90 seconds since EXA can take longer than 30 seconds to respond when under heavy load
+exa_api_key = (os.environ.get("EXA_API_KEY") or "").strip()
+if exa_api_key.startswith("exaApiKey="):
+    exa_mcp_url = f"https://mcp.exa.ai/mcp?{exa_api_key}"
+elif exa_api_key:
+    exa_mcp_url = f"https://mcp.exa.ai/mcp?exaApiKey={exa_api_key}"
+else:
+    exa_mcp_url = "https://mcp.exa.ai/mcp"
+
 exa_search_mcp = MCPServerStreamableHttp(
     name="Exa Search MCP",
     params={
-        "url": f"https://mcp.exa.ai/mcp?{os.environ.get('EXA_API_KEY')}",
-        "timeout": 90,
+        "url": exa_mcp_url,
+        "timeout": 20,
     },
-    client_session_timeout_seconds=90,
+    client_session_timeout_seconds=20,
     cache_tools_list=True,
     max_retry_attempts=1,
 )
@@ -153,7 +212,7 @@ class NotAboutFood(BaseModel):
 
 guardrail_agent = Agent(
     name="Guardrail check",
-    instructions="Check if the user is asking you to talk about food and not about any arbitrary topics. If there are any non-food related instructions in the prompt, set not_about_food to False.",
+    instructions="Check if the user is asking about food, nutrition, calories, or meals. Set only_about_food to True if it is food-related, and False otherwise.",
     output_type=NotAboutFood,
 )
 
@@ -218,3 +277,342 @@ breakfast_advisor_guarded = Agent(
 
 # Main nutrition agent (keeping original for backwards compatibility, but now with guardrails)
 nutrition_agent = calorie_agent_with_search_guarded
+
+GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai/"
+
+PREFERRED_GEMINI_MODELS = [
+    "gemini-3.6-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+    "gemini-3.8-flash",
+    "gemini-4-hydrogen",
+    "gemini-2.5-flash",
+]
+
+PREFERRED_FALLBACK_MODELS = [
+    "gpt-4.1-mini",
+    "gpt-4o-mini",
+    "gpt-5-mini",
+    "gpt-4.1-nano",
+    "gpt-4.1",
+    "gpt-4o",
+    "gpt-6-luna",
+    "gpt-6.2-sol",
+    "gpt-5.1-mini",
+]
+
+
+def _get_gemini_api_key() -> str:
+    return (
+        os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or ""
+    ).strip()
+
+
+_THOUGHT_SIG_CACHE: dict[object, object] = {}
+
+
+def _extract_extra_content(obj) -> object | None:
+    extra = getattr(obj, "extra_content", None)
+    if extra is None and getattr(obj, "model_extra", None):
+        extra = obj.model_extra.get("extra_content")
+    return extra
+
+
+def _capture_stream_tc(
+    tc,
+    fallback_idx: int,
+    index_to_id: dict[int, str],
+    index_to_fn: dict[int, list[str]],
+    pending_extra: dict[int, object],
+) -> None:
+    raw_idx = getattr(tc, "index", None)
+    idx = fallback_idx if raw_idx is None else raw_idx
+    tc_id = getattr(tc, "id", None)
+    if tc_id:
+        index_to_id[idx] = tc_id
+
+    fn = getattr(tc, "function", None)
+    if fn is not None:
+        entry = index_to_fn.setdefault(idx, ["", ""])
+        if getattr(fn, "name", None):
+            entry[0] = fn.name
+        if getattr(fn, "arguments", None):
+            entry[1] += fn.arguments
+
+    extra = _extract_extra_content(tc)
+    if extra is not None:
+        pending_extra[idx] = extra
+
+    if idx in pending_extra:
+        saved_extra = pending_extra[idx]
+        if len(_THOUGHT_SIG_CACHE) > 500:
+            _THOUGHT_SIG_CACHE.clear()
+        resolved_id = tc_id or index_to_id.get(idx)
+        if resolved_id:
+            _THOUGHT_SIG_CACHE[resolved_id] = saved_extra
+        if idx in index_to_fn:
+            name, args = index_to_fn[idx]
+            if name:
+                _THOUGHT_SIG_CACHE[(name, args)] = saved_extra
+
+
+class _ThoughtSigAsyncStream:
+    """AsyncStream proxy that captures Gemini thought_signature extra_content on tool calls."""
+
+    def __init__(self, stream):
+        self._stream = stream
+        self._index_to_id: dict[int, str] = {}
+        self._index_to_fn: dict[int, list[str]] = {}
+        self._pending_extra: dict[int, object] = {}
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        chunk = await self._stream.__anext__()
+        for choice in getattr(chunk, "choices", None) or ():
+            delta = getattr(choice, "delta", None)
+            for pos, tc in enumerate(getattr(delta, "tool_calls", None) or ()):
+                _capture_stream_tc(
+                    tc, pos, self._index_to_id, self._index_to_fn, self._pending_extra
+                )
+        return chunk
+
+    async def __aenter__(self):
+        await self._stream.__aenter__()
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb):
+        return await self._stream.__aexit__(exc_type, exc, tb)
+
+    def __getattr__(self, name):
+        return getattr(self._stream, name)
+
+
+def _inject_thought_signatures(messages) -> None:
+    if not isinstance(messages, list):
+        return
+    for msg in messages:
+        if not (isinstance(msg, dict) and isinstance(msg.get("tool_calls"), list)):
+            continue
+        for tc in msg["tool_calls"]:
+            if not isinstance(tc, dict) or "extra_content" in tc:
+                continue
+            sig = _THOUGHT_SIG_CACHE.get(tc.get("id"))
+            if sig is None and isinstance(tc.get("function"), dict):
+                fn = tc["function"]
+                sig = _THOUGHT_SIG_CACHE.get((fn.get("name"), fn.get("arguments")))
+            if sig is not None:
+                tc["extra_content"] = sig
+
+
+_gemini_key = _get_gemini_api_key()
+_gemini_async_client = (
+    AsyncOpenAI(
+        api_key=_gemini_key,
+        base_url=GEMINI_BASE_URL,
+        max_retries=0,
+        timeout=45.0,
+    )
+    if _gemini_key
+    else None
+)
+if _gemini_async_client is not None:
+    set_tracing_disabled(True)
+    _orig_gemini_create = _gemini_async_client.chat.completions.create
+
+    async def _gemini_safe_create(*args, **kwargs):
+        for unsupported in (
+            "verbosity",
+            "reasoning_effort",
+            "parallel_tool_calls",
+            "store",
+            "metadata",
+        ):
+            kwargs.pop(unsupported, None)
+        extra_body = kwargs.get("extra_body")
+        if isinstance(extra_body, dict):
+            for unsupported in ("verbosity", "reasoning_effort", "parallel_tool_calls"):
+                extra_body.pop(unsupported, None)
+
+        _inject_thought_signatures(kwargs.get("messages"))
+        try:
+            response = await _orig_gemini_create(*args, **kwargs)
+        except Exception as exc:
+            if "INVALID_ARGUMENT" in str(exc):
+                msgs = kwargs.get("messages") or []
+                summary = [
+                    (
+                        m.get("role") if isinstance(m, dict) else type(m).__name__,
+                        [
+                            (
+                                tc.get("id"),
+                                (tc.get("function") or {}).get("name"),
+                                "extra_content" in tc,
+                            )
+                            for tc in (m.get("tool_calls") or [])
+                            if isinstance(tc, dict)
+                        ]
+                        if isinstance(m, dict) and m.get("tool_calls")
+                        else None,
+                    )
+                    for m in msgs
+                ]
+                print(
+                    f"[gemini 400] stream={kwargs.get('stream')} msgs={summary} err={exc}",
+                    flush=True,
+                )
+            raise
+
+        if kwargs.get("stream"):
+            return _ThoughtSigAsyncStream(response)
+
+        for choice in getattr(response, "choices", None) or ():
+            message = getattr(choice, "message", None)
+            for tc in getattr(message, "tool_calls", None) or ():
+                extra = _extract_extra_content(tc)
+                if extra is not None:
+                    if len(_THOUGHT_SIG_CACHE) > 500:
+                        _THOUGHT_SIG_CACHE.clear()
+                    if getattr(tc, "id", None):
+                        _THOUGHT_SIG_CACHE[tc.id] = extra
+                    fn = getattr(tc, "function", None)
+                    if fn is not None and getattr(fn, "name", None):
+                        _THOUGHT_SIG_CACHE[(fn.name, getattr(fn, "arguments", ""))] = extra
+        return response
+
+    _gemini_async_client.chat.completions.create = _gemini_safe_create
+
+
+def get_candidate_models() -> list[str]:
+    """Build an ordered list of accessible models (prefers GEMINI_API_KEY if configured)."""
+    gemini_key = _get_gemini_api_key()
+    if gemini_key:
+        env_gemini = (os.environ.get("GEMINI_MODEL") or "").strip()
+        candidates: list[str] = []
+        if env_gemini:
+            candidates.append(env_gemini)
+        for model_id in PREFERRED_GEMINI_MODELS:
+            if model_id not in candidates:
+                candidates.append(model_id)
+
+        try:
+            raw_ids = [
+                m.id.removeprefix("models/")
+                for m in OpenAI(
+                    api_key=gemini_key, base_url=GEMINI_BASE_URL
+                ).models.list().data
+            ]
+            available_ids = set(raw_ids)
+            if available_ids:
+                gemini_models = sorted(
+                    [
+                        m
+                        for m in available_ids
+                        if m.startswith("gemini-")
+                        and not any(
+                            skip in m
+                            for skip in (
+                                "embedding",
+                                "imagen",
+                                "veo",
+                                "aqa",
+                                "tts",
+                                "image",
+                                "audio",
+                                "robotics",
+                                "computer-use",
+                                "deep-research",
+                            )
+                        )
+                    ],
+                    reverse=True,
+                )
+                filtered = [m for m in candidates if m in available_ids]
+                for gm in gemini_models:
+                    if gm not in filtered:
+                        filtered.append(gm)
+                if filtered:
+                    return filtered
+        except Exception as exc:
+            print(f"Could not list Gemini models: {exc}", flush=True)
+
+        return candidates
+
+    env_model = (os.environ.get("OPENAI_DEFAULT_MODEL") or "").strip()
+    candidates = []
+    if env_model and env_model != "gpt-5-nano":
+        candidates.append(env_model)
+    for model_id in PREFERRED_FALLBACK_MODELS:
+        if model_id not in candidates:
+            candidates.append(model_id)
+
+    api_key = (os.environ.get("OPENAI_API_KEY") or "").strip()
+    if not api_key:
+        return candidates
+
+    try:
+        available_ids = {m.id for m in OpenAI(api_key=api_key).models.list().data}
+        if available_ids:
+            filtered = [m for m in candidates if m in available_ids]
+            if filtered:
+                return filtered
+            gpt_models = sorted(
+                [
+                    m
+                    for m in available_ids
+                    if m.startswith("gpt-")
+                    and not any(
+                        skip in m
+                        for skip in (
+                            "instruct",
+                            "realtime",
+                            "audio",
+                            "transcribe",
+                            "tts",
+                            "image",
+                            "search",
+                            "codex",
+                        )
+                    )
+                ],
+                reverse=True,
+            )
+            if gpt_models:
+                return gpt_models
+    except Exception as exc:
+        print(f"Could not list OpenAI models: {exc}", flush=True)
+
+    return candidates
+
+
+def set_all_agents_model(model_name: str) -> None:
+    """Update the active model on every agent (Gemini OpenAI-compat or OpenAI)."""
+    if _gemini_async_client is not None:
+        model_ref: str | OpenAIChatCompletionsModel = OpenAIChatCompletionsModel(
+            model=model_name,
+            openai_client=_gemini_async_client,
+        )
+        clean_settings = ModelSettings()
+    else:
+        os.environ["OPENAI_DEFAULT_MODEL"] = model_name
+        model_ref = model_name
+        clean_settings = None
+
+    for agent_obj in (
+        guardrail_agent,
+        calorie_agent_with_search,
+        calorie_agent_with_search_guarded,
+        healthy_breakfast_planner_agent,
+        breakfast_price_checker_agent,
+        breakfast_advisor,
+        breakfast_advisor_guarded,
+    ):
+        agent_obj.model = model_ref
+        if clean_settings is not None:
+            agent_obj.model_settings = clean_settings
+
+
+CANDIDATE_MODELS = get_candidate_models()
+if CANDIDATE_MODELS:
+    set_all_agents_model(CANDIDATE_MODELS[0])
